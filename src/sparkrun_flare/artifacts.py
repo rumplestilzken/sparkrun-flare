@@ -204,7 +204,13 @@ def verify_local(context, state):
             result = session.execute(host, argv, timeout=7200)
             if result.returncode:
                 raise RuntimeError(f"{host}: local core native verification failed: " + result.stderr.decode(errors="replace"))
-            _validate_inspection(json.loads(result.stdout), len(context.plan.host_list), rank)
+            data = json.loads(result.stdout)
+            _validate_inspection(data, len(context.plan.host_list), rank)
+            # The core's baked contract must cover what the recipe declares;
+            # a local verify is the last gate before a cached core is served.
+            from .resolution import require_inspection_capacity
+
+            require_inspection_capacity(context.plan.recipe, data, where=f"{host}: local core")
 
         _parallel(session, context.plan.host_list, lambda host, rank: verify_host(
             context.plan.host_list[0] if head_only else host, rank,

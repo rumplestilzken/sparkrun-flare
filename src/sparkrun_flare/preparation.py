@@ -73,12 +73,16 @@ class PreparationPlan:
     settings: dict
     commands: tuple[tuple[str, ...], ...]
     inspectors: tuple[tuple[str, ...], ...]
+    #: Context/chunk/concurrency the recipe declared for the export; the
+    #: inspection of the published core must meet all three.
+    capacity: dict | None = None
 
     def describe(self):
         return {
             "hosts": list(self.hosts),
             "output": self.settings["target"],
             "stage": self.settings["stage"],
+            "capacity": self.capacity,
             "commands": [{"host": host, "argv": list(command)} for host, command in zip(self.hosts, self.commands, strict=True)],
             "steps": [
                 "preflight idle GPUs and tools",
@@ -92,7 +96,7 @@ class PreparationPlan:
         }
 
 
-def plan_preparation(recipe, hosts, *, rendezvous=None, run_id=None, overrides=None):
+def plan_preparation(recipe, hosts, *, rendezvous=None, run_id=None, overrides=None, capacity=None):
     runtime = FlareRuntime()
     package, values = runtime._validated_config(recipe, overrides)
     if not hosts or len(set(hosts)) != len(hosts):
@@ -184,7 +188,11 @@ def plan_preparation(recipe, hosts, *, rendezvous=None, run_id=None, overrides=N
         inspect += ["--publisher-keys", key]
     # Verify all ranks on the head, then each host's selected rank after copy.
     inspectors = tuple(tuple(inspect + (["--rank", str(rank)] if world > 1 else [])) for rank in range(world))
-    return PreparationPlan(tuple(hosts), settings, tuple(commands), inspectors)
+    if capacity is None:
+        from .resolution import prepared_capacity
+
+        capacity = prepared_capacity(recipe)
+    return PreparationPlan(tuple(hosts), settings, tuple(commands), inspectors, capacity)
 
 
 def _helper(operation, settings):
@@ -291,6 +299,16 @@ def _validate_inspection(data, world, rank):
     return cluster
 
 
+def _validate_capacity(plan, data, host):
+    """The exported core's baked contract must cover the recipe's declaration."""
+    from .resolution import require_prepared_capacity
+
+    model = data.get("model")
+    if not isinstance(model, dict):
+        model = data.get("contract")
+    require_prepared_capacity(getattr(plan, "capacity", None), model, where=f"{host}: prepared core")
+
+
 def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=False, report=print, before_capture=None):
     """Own and close the session on success, failure, timeout, or interruption."""
     if not callable(getattr(session, "open_process", None)):
@@ -301,6 +319,12 @@ def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=Fal
         raise ValueError("timeout must be positive")
     settings = plan.settings
     expired = threading.Event()
+
+    def inspected(host, rank, inspector):
+        data = json.loads(_checked(session, host, inspector, timeout=timeout))
+        cluster = _validate_inspection(data, len(plan.hosts), rank)
+        _validate_capacity(plan, data, host)
+        return cluster
 
     def cancel_expired():
         expired.set()
@@ -320,7 +344,7 @@ def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=Fal
                 for rank, host in enumerate(plan.hosts):
                     inspector = list(plan.inspectors[rank])
                     inspector[2] = str(PurePosixPath(settings["target"]) / settings["filename"])
-                    _validate_inspection(json.loads(_checked(session, host, inspector, timeout=timeout)), len(plan.hosts), rank)
+                    inspected(host, rank, inspector)
                 report("Reusing verified prepared package at " + settings["target"])
                 return
             if any(cached.values()):
@@ -352,7 +376,7 @@ def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=Fal
         expected = json.loads(_checked(session, head, _helper("manifest", settings), timeout=timeout))
         identities = []
         for rank, inspector in enumerate(plan.inspectors):
-            identities.append(_validate_inspection(json.loads(_checked(session, head, inspector, timeout=timeout)), len(plan.hosts), rank))
+            identities.append(inspected(head, rank, inspector))
         if settings.get("head_only"):
             # Group members are inputs to CPU assembly on rank zero. Their full
             # closures were verified there above; distribute only the final core.
@@ -370,9 +394,7 @@ def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=Fal
                 received = json.loads(_checked(session, host, _helper("manifest", settings), timeout=timeout))
                 if received != expected:
                     raise RuntimeError(f"{host}: package transfer integrity mismatch")
-            identity = _validate_inspection(
-                json.loads(_checked(session, host, plan.inspectors[rank], timeout=timeout)), len(plan.hosts), rank
-            )
+            identity = inspected(host, rank, plan.inspectors[rank])
             if identity != identities[rank]:
                 raise RuntimeError(f"{host}: package cluster identity changed")
 

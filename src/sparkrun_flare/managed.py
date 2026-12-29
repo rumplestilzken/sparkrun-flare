@@ -330,6 +330,7 @@ class ManagedSession:
 
 def prepare_managed(context, facts, image, *, source_settings=None):
     from ._compat import scope_operation, preparation_address, stage_auxiliary_image
+    from .resolution import prepared_capacity
     from sparkrun.plugins import resolve_hf_token
 
     recipe = context.plan.recipe
@@ -432,6 +433,9 @@ def prepare_managed(context, facts, image, *, source_settings=None):
                 "publisher_keys": [ROOT + "/public/" + key + "/publisher.json"],
                 "trust_store": ROOT + "/public/" + key + "/trust.toml",
             },
+            # capture holds the derived ignition options without checkpoint_config;
+            # the declaration lives on the original recipe.
+            capacity=prepared_capacity(recipe),
         )
         plan.settings["managed"] = True
         if layout:

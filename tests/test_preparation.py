@@ -116,7 +116,7 @@ from pathlib import Path
 args=sys.argv[1:]
 world=json.loads(Path(args[1]).read_text())["world"]
 rank=int(args[args.index("--rank")+1]) if "--rank" in args else 0
-print(json.dumps({{"core":{{"ranks":world,"cluster":{{"world":world,"export_id":"same-export"}} if world>1 else None}}, "ranks":[{{"rank":rank}}]}}))
+print(json.dumps({{"core":{{"ranks":world,"cluster":{{"world":world,"export_id":"same-export"}} if world>1 else None}}, "ranks":[{{"rank":rank}}], "model":{{"max_sequence_tokens":10485760,"prefill_chunk_size":2048,"max_active":64}}}}))
 """)
     flare.chmod(0o755)
     return {"executable": str(ignition), "flare_executable": str(flare)}

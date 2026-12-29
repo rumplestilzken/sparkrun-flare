@@ -129,6 +129,63 @@ def require_capacity(recipe, plans, facts=None):
             raise PublishedUnavailable("published core has a different baked prefill chunk")
 
 
+def prepared_capacity(recipe):
+    """Context, prefill chunk and concurrency a local preparation declares.
+
+    Read from the recipe's own preparation block: ``checkpoint_config`` carries
+    the context (the 10M lane sets ``text_config.max_position_embeddings``) and
+    ``max_concurrency``/``prefill_chunk_size`` are the export contract.  These
+    are the same three declarations :func:`require_capacity` enforces for
+    published cores; the prepared/local side needs them checked against the
+    core's own inspection after the export.
+    """
+    prepare = (recipe.plugin_item("flare") or {}).get("prepare") or {}
+    config = prepare.get("checkpoint_config") or {}
+    text = config.get("text_config", config) if isinstance(config, dict) else {}
+    if not isinstance(text, dict):
+        text = {}
+    return {
+        "context": text.get("max_position_embeddings"),
+        "chunk": prepare.get("prefill_chunk_size"),
+        "concurrency": prepare.get("max_concurrency"),
+    }
+
+
+def require_prepared_capacity(want, model, *, where="prepared core"):
+    """Refuse a core whose baked contract does not cover the recipe's declaration.
+
+    ``model`` is the inspection's deployment summary (``max_sequence_tokens``,
+    ``max_active``, ``prefill_chunk_size``).  A recipes tree without the
+    checkpoint context hook bakes the default 1M window while the recipe still
+    declares 10,485,760; without this check that narrower core would be
+    published and served silently.
+    """
+    if not want or all(value is None for value in want.values()):
+        return
+    if not isinstance(model, dict) or not model:
+        raise ValueError(f"{where}: inspection reported no deployment contract (engine too old to report model capacity)")
+    conflicts = []
+    context = want.get("context")
+    if context is not None and (model.get("max_sequence_tokens") or 0) < context:
+        conflicts.append(f"max_sequence_tokens {model.get('max_sequence_tokens')} is below the declared context {context}")
+    concurrency = want.get("concurrency")
+    if concurrency is not None and (model.get("max_active") or 0) < concurrency:
+        conflicts.append(f"max_active {model.get('max_active')} is below the declared concurrency {concurrency}")
+    chunk = want.get("chunk")
+    if chunk is not None and model.get("prefill_chunk_size") != chunk:
+        conflicts.append(f"prefill_chunk_size {model.get('prefill_chunk_size')} differs from the declared chunk {chunk}")
+    if conflicts:
+        raise ValueError(f"{where} does not satisfy the recipe: " + "; ".join(conflicts))
+
+
+def require_inspection_capacity(recipe, data, *, where="prepared core"):
+    """Apply a recipe's declared capacity to one ``flare inspect --json`` document."""
+    model = data.get("model") if isinstance(data, dict) else None
+    if not isinstance(model, dict) and isinstance(data, dict):
+        model = data.get("contract")
+    require_prepared_capacity(prepared_capacity(recipe), model, where=where)
+
+
 def acquire(context, facts, image, source, *, cached=None):
     from . import artifacts
     from .download import is_published, prepare_published
